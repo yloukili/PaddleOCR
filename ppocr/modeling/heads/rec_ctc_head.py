@@ -73,6 +73,7 @@ class CTCHead(nn.Layer):
         self.out_channels = out_channels
         self.mid_channels = mid_channels
         self.return_feats = return_feats
+        self.return_logits = kwargs.get("return_logits", False)
 
     def forward(self, x, targets=None):
         if self.mid_channels is None:
@@ -81,12 +82,24 @@ class CTCHead(nn.Layer):
             x = self.fc1(x)
             predicts = self.fc2(x)
 
-        if self.return_feats:
-            result = (x, predicts)
-        else:
-            result = predicts
-        if not self.training:
-            predicts = F.softmax(predicts, axis=2)
-            result = predicts
+        # predicts = logits (T x C)
+        logits = predicts
 
-        return result
+        if not self.training:
+            probs = F.softmax(predicts, axis=2)
+
+            if self.return_logits:
+                print("VIET OCR - logits")
+
+                return {
+                    "logits": logits,
+                    "probs": probs,
+                }
+
+            return probs
+
+        # training mode (inchangé)
+        if self.return_feats:
+            return (x, predicts)
+
+        return predicts

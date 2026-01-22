@@ -423,6 +423,9 @@ class PaddleOCR(PaddleXPipelineWrapper):
                 rec_model_name = "PP-OCRv5_server_rec"
             elif lang == "en":
                 rec_model_name = "en_PP-OCRv5_mobile_rec"
+            elif lang == "vi":
+                rec_lang = "vi"            
+                return "PP-OCRv5_server_det", "PP-OCRv5_server_rec"
             elif lang in LATIN_LANGS:
                 rec_lang = "latin"
             elif lang in ESLAV_LANGS:

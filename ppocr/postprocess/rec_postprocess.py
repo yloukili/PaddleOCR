@@ -95,10 +95,16 @@ class BaseRecLabelDecode(object):
         for c_i, char in enumerate(text):
             if "\u4e00" <= char <= "\u9fff":
                 c_state = "cn"
-            elif bool(re.search("[a-zA-Z0-9]", char)):
+            # Use \w with UNICODE flag to match letters (including accented chars like ä, ö, ü, é, etc.) and digits
+            # Exclude underscore since \w includes it but we want to treat it as splitter
+            elif bool(re.search(r"[\w]", char, re.UNICODE)) and char != "_":
                 c_state = "en&num"
             else:
                 c_state = "splitter"
+
+            # Handle apostrophes in French words like "n'êtes"
+            if char == "'" and state == "en&num":
+                c_state = "en&num"
 
             if (
                 char == "."
@@ -190,42 +196,191 @@ class BaseRecLabelDecode(object):
 
     def get_ignored_tokens(self):
         return [0]  # for ctc blank
-
-
 class CTCLabelDecode(BaseRecLabelDecode):
-    """Convert between text-label and text-index"""
+    """Convert between text-label and text-index (CTC)"""
 
-    def __init__(self, character_dict_path=None, use_space_char=False, **kwargs):
-        super(CTCLabelDecode, self).__init__(character_dict_path, use_space_char)
+    def __init__(
+        self,
+        character_dict_path=None,
+        use_space_char=False,
+        lang=None,
+        lm_path=None,
+        lm_weight=0.6,
+        beam_size=5,
+        word_score=-0.5,
+        **kwargs,
+    ):
+        print("CTC is loading")
+        
+        super().__init__(character_dict_path, use_space_char)
+        print({"character_dict_path": character_dict_path,
+            "use_space_char": use_space_char,
+            "lang": lang,
+            "lm_path": lm_path , "use_lm": bool(lm_path),
+            "beam_size": beam_size,
+            "lm_weight": lm_weight,
+            "word_score":word_score})
+        
+        self.lang = lang
+        self.lm_path = lm_path
+
+        # ---- LM parameters ----
+        self.use_lm = bool(lm_path)
+        self.beam_size = beam_size
+        self.lm_weight = lm_weight
+        self.word_score = word_score
+
+        if self.use_lm:
+            import kenlm
+            self.lm = kenlm.Model(lm_path)
+            print("kenLM loaded")
+        else:
+            self.lm = None
 
     def __call__(self, preds, label=None, return_word_box=False, *args, **kwargs):
-        if isinstance(preds, tuple) or isinstance(preds, list):
+        # -------------------------------------------------
+        # VIETNAMESE : CTC + BEAM SEARCH + KENLM
+        # -------------------------------------------------
+        print("CTC is working")
+        if (
+            self.lang == "vi"
+            and isinstance(preds, dict)
+            and "logits" in preds
+            and label is None  # inference only
+        ):
+            logits = preds["logits"]
+
+            # Tensor -> numpy
+            if isinstance(logits, paddle.Tensor):
+                logits = logits.numpy()
+
+            # logits shape: [B, T, C] → take first batch
+            if logits.ndim == 3:
+                logits = logits[0]
+
+            if self.use_lm:
+                texts, scores = ctc_beam_search(
+                    logits=logits,
+                    charset=self.character,
+                    lm=self.lm,
+                    beam_width=self.beam_size,
+                    lm_weight=self.lm_weight,
+                    word_score=self.word_score,
+                )
+            else:
+                texts, scores = self.decode_greedy(logits)
+
+            # PaddleOCR expects: List[(text, score)]
+            return [(texts[0], scores[0])]
+
+        # -------------------------------------------------
+        # DEFAULT PaddleOCR BEHAVIOR
+        # -------------------------------------------------
+        if isinstance(preds, (tuple, list)):
             preds = preds[-1]
+
         if isinstance(preds, paddle.Tensor):
             preds = preds.numpy()
+
         preds_idx = preds.argmax(axis=2)
         preds_prob = preds.max(axis=2)
+
         text = self.decode(
             preds_idx,
             preds_prob,
             is_remove_duplicate=True,
             return_word_box=return_word_box,
         )
+
         if return_word_box:
             for rec_idx, rec in enumerate(text):
                 wh_ratio = kwargs["wh_ratio_list"][rec_idx]
                 max_wh_ratio = kwargs["max_wh_ratio"]
                 rec[2][0] = rec[2][0] * (wh_ratio / max_wh_ratio)
+
         if label is None:
             return text
+
         label = self.decode(label)
         return text, label
 
     def add_special_char(self, dict_character):
-        dict_character = ["blank"] + dict_character
-        return dict_character
+        return ["blank"] + dict_character
+    
+"""
+--------------------------------------------------------------------------------------------
+Utilitary function for the logits case
+--------------------------------------------------------------------------------------------
+"""
+def collapse_ctc_path(path, blank_id=0):
+    collapsed = []
+    prev = None
+    for p in path:
+        if p == prev:
+            continue
+        if p != blank_id:
+            collapsed.append(p)
+        prev = p
+    return collapsed
 
 
+def ctc_beam_search(
+    logits,
+    charset,
+    lm=None,
+    beam_width=5,
+    lm_weight=0.6,
+    word_score=-0.5,
+    blank_id=0,
+):
+    import math
+
+    T, C = logits.shape
+    beams = [([], 0.0)]
+
+    for t in range(T):
+        new_beams = {}
+        probs = logits[t]
+
+        for path, score in beams:
+            for c in range(C):
+                p = probs[c]
+                if p <= 0:
+                    continue
+
+                new_path = path + [c]
+                new_score = score + math.log(p)
+
+                key = tuple(new_path)
+                if key not in new_beams or new_beams[key] < new_score:
+                    new_beams[key] = new_score
+
+        beams = sorted(
+            new_beams.items(),
+            key=lambda x: x[1],
+            reverse=True
+        )[:beam_width]
+
+        beams = [(list(k), v) for k, v in beams]
+
+    results = {}
+    for path, score in beams:
+        collapsed = collapse_ctc_path(path, blank_id)
+        text = "".join(charset[i] for i in collapsed if i < len(charset))
+
+        if not text:
+            continue
+
+        if lm is not None:
+            score += lm_weight * lm.score(text) + word_score
+
+        if text not in results or results[text] < score:
+            results[text] = score
+
+    texts = sorted(results.keys(), key=lambda k: results[k], reverse=True)
+    scores = [results[t] for t in texts]
+
+    return texts, scores
 class DistillationCTCLabelDecode(CTCLabelDecode):
     """
     Convert
